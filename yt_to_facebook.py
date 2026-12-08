@@ -77,7 +77,12 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
     fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
     urls = [item["url"], f"https://www.youtube.com/watch?v={item['id']}"]
 
-    client_profiles = [None, "android_vr", "tv", "tv_simply", "tv,web_safari", "android,web"]
+    has_cookies = bool(cookies_path and cookies_path.exists())
+    client_profiles = (
+        [None, "web,mweb", "tv,web_safari", "tv_simply"]
+        if has_cookies
+        else [None, "android_vr", "tv", "tv_simply", "tv,web_safari", "android,web"]
+    )
     last_err = ""
     for url in dict.fromkeys(urls):
         for profile in client_profiles:
@@ -88,13 +93,14 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
                 "--no-playlist",
                 "--no-write-subs",
                 "--no-write-auto-subs",
+                "--remote-components", "ejs:github",
                 "--merge-output-format", "mp4",
                 "-f", fmt,
                 "--retries", "3",
                 "--socket-timeout", "20",
                 "-o", out_tmpl,
             ]
-            if cookies_path and cookies_path.exists():
+            if has_cookies and cookies_path:
                 cmd.extend(["--cookies", str(cookies_path)])
             if profile:
                 cmd.extend(["--extractor-args", f"youtube:player_client={profile}"])
@@ -111,6 +117,7 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
             if "not a bot" in err_lower or "sign in to confirm" in err_lower:
                 print(f"[warn] yt-dlp bot check on profile={profile}: trying next client...", file=sys.stderr)
                 continue
+            print(f"[warn] yt-dlp failed on profile={profile}: {last_err[-240:]}", file=sys.stderr)
             time.sleep(1.5)
 
     err_lower = last_err.lower()
