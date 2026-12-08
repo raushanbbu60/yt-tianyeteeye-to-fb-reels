@@ -77,7 +77,7 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
     fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
     urls = [item["url"], f"https://www.youtube.com/watch?v={item['id']}"]
 
-    client_profiles = [None, "tv,web_safari", "android,web"]
+    client_profiles = [None, "android_vr", "tv", "tv_simply", "tv,web_safari", "android,web"]
     last_err = ""
     for url in dict.fromkeys(urls):
         for profile in client_profiles:
@@ -106,13 +106,15 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
                 for f in files:
                     if f.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov") and f.stat().st_size > 0:
                         return f
-            last_err = (proc.stderr or proc.stdout or "yt-dlp failed")[:350]
-            if "confirm you're not a bot" in last_err.lower() or "sign in to confirm" in last_err.lower():
+            last_err = (proc.stderr or proc.stdout or "yt-dlp failed")[-500:]
+            err_lower = last_err.lower()
+            if "not a bot" in err_lower or "sign in to confirm" in err_lower:
                 print(f"[warn] yt-dlp bot check on profile={profile}: trying next client...", file=sys.stderr)
                 continue
             time.sleep(1.5)
 
-    if "confirm you're not a bot" in last_err.lower() or "sign in to confirm" in last_err.lower():
+    err_lower = last_err.lower()
+    if "not a bot" in err_lower or "sign in to confirm" in err_lower:
         raise RuntimeError(f"YOUTUBE_BOT_CHECK: YouTube blocked download without YT_COOKIES: {last_err}")
     raise RuntimeError(f"Failed to download YouTube video {item['id']}: {last_err}")
 
