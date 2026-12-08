@@ -1,0 +1,17 @@
+name = "yt-tianyeteeye-watcher"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+YT_CHANNEL_ID = "UCL2YKuCaQ-VjM4Okqrz70Eg"
+GITHUB_OWNER = "raushanbbu60"
+GITHUB_REPO = "yt-tianyeteeye-to-fb-reels"
+GITHUB_WORKFLOW = "yt_to_facebook.yml"
+GITHUB_REF = "main"
+
+[[kv_namespaces]]
+binding = "YT_TIANYETEEYE_STATE"
+id = "bc900490d9ff4a2c92b7c5138ccb2b61"

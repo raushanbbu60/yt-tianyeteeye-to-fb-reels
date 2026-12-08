@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.mp4
+*.mkv
+*.webm
+*.m4a
+*.part
+tmp/
+cookies.txt
+yt_cookies.txt
+.env
+.dev.vars
+node_modules/
+.wrangler/

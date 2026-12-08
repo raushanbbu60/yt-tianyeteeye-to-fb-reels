@@ -1,0 +1,3 @@
+# YouTube (`@tianyeteeye`) → Facebook Reels (`Lyapo Tanya`) 24×7×365 Autopilot
+
+Monitors YouTube channel **@tianyeteeye** (`UCL2YKuCaQ-VjM4Okqrz70Eg`) every 1 minute via a free Cloudflare Worker + YouTube Atom RSS feed, downloads new Shorts/videos with `yt-dlp`, strips all YouTube metadata (`-map_metadata -1 -map_chapters -1 -fflags +bitexact`) with light FFmpeg color/crop polish + `-14 LUFS` audio normalization, generates a viral USA English caption + hashtags from the Chinese title via Gemini Flash (with `deep-translator` fallback), and publishes directly to Facebook Page **Lyapo Tanya** (`v25.0`).
