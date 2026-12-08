@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -17,8 +18,8 @@ MAX_POSTED_IDS = 300
 
 GEMINI_MODELS = [
     "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
 ]
 
@@ -74,18 +75,18 @@ def fetch_rss_entries(channel_id: str) -> list[dict[str, Any]]:
 
 def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: Path | None) -> Path:
     out_tmpl = str(work_dir / "raw.%(ext)s")
-    fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+    fmt = "bv*[height>=1080]+ba/bv*[width>=720]+ba/bv*[height>=720]+ba/bv*+ba/b"
     urls = [item["url"], f"https://www.youtube.com/watch?v={item['id']}"]
 
     has_cookies = bool(cookies_path and cookies_path.exists())
-    client_profiles = (
-        [None, "web,mweb", "tv,web_safari", "tv_simply"]
+    attempts: list[tuple[bool, str | None]] = (
+        [(True, None), (True, "web,mweb"), (True, "tv,web_safari"), (True, "tv_simply"), (False, "android_vr"), (False, "tv")]
         if has_cookies
-        else [None, "android_vr", "tv", "tv_simply", "tv,web_safari", "android,web"]
+        else [(False, None), (False, "android_vr"), (False, "tv"), (False, "tv_simply"), (False, "tv,web_safari")]
     )
     last_err = ""
     for url in dict.fromkeys(urls):
-        for profile in client_profiles:
+        for use_cookies, profile in attempts:
             for f in work_dir.glob("raw.*"):
                 f.unlink(missing_ok=True)
             cmd = [
@@ -95,12 +96,13 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
                 "--no-write-auto-subs",
                 "--remote-components", "ejs:github",
                 "--merge-output-format", "mp4",
+                "-S", "res:1080,fps,vcodec:h264,acodec:m4a",
                 "-f", fmt,
                 "--retries", "3",
                 "--socket-timeout", "20",
                 "-o", out_tmpl,
             ]
-            if has_cookies and cookies_path:
+            if use_cookies and cookies_path:
                 cmd.extend(["--cookies", str(cookies_path)])
             if profile:
                 cmd.extend(["--extractor-args", f"youtube:player_client={profile}"])
@@ -115,25 +117,26 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
             last_err = (proc.stderr or proc.stdout or "yt-dlp failed")[-500:]
             err_lower = last_err.lower()
             if "not a bot" in err_lower or "sign in to confirm" in err_lower:
-                print(f"[warn] yt-dlp bot check on profile={profile}: trying next client...", file=sys.stderr)
+                print(f"[warn] yt-dlp bot check (cookies={use_cookies}, profile={profile}): trying next...", file=sys.stderr)
                 continue
-            print(f"[warn] yt-dlp failed on profile={profile}: {last_err[-240:]}", file=sys.stderr)
+            print(f"[warn] yt-dlp failed (cookies={use_cookies}, profile={profile}): {last_err[-240:]}", file=sys.stderr)
             time.sleep(1.5)
 
     err_lower = last_err.lower()
     if "not a bot" in err_lower or "sign in to confirm" in err_lower:
-        raise RuntimeError(f"YOUTUBE_BOT_CHECK: YouTube blocked download without YT_COOKIES: {last_err}")
+        label = "YOUTUBE_COOKIES_EXPIRED" if has_cookies else "YOUTUBE_BOT_CHECK"
+        raise RuntimeError(f"{label}: YouTube blocked download: {last_err}")
     raise RuntimeError(f"Failed to download YouTube video {item['id']}: {last_err}")
 
 
 def probe_media(path: Path) -> dict[str, Any]:
     cmd = [
         "ffprobe", "-v", "error",
-        "-show_entries", "stream=codec_type,width,height:format=duration:format_tags",
+        "-show_entries", "stream=codec_type,width,height:stream_tags:format=duration:format_tags",
         "-of", "json", str(path),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    info: dict[str, Any] = {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "format_tags": {}}
+    info: dict[str, Any] = {"duration": 0.0, "width": 0, "height": 0, "has_audio": False, "format_tags": {}, "stream_tags": []}
     if proc.returncode != 0:
         return info
     try:
@@ -142,6 +145,8 @@ def probe_media(path: Path) -> dict[str, Any]:
         info["duration"] = float(fmt.get("duration") or 0.0)
         info["format_tags"] = fmt.get("tags") or {}
         for st in data.get("streams") or []:
+            if st.get("tags"):
+                info["stream_tags"].append({st.get("codec_type"): st.get("tags")})
             if st.get("codec_type") == "video" and not info["width"]:
                 info["width"] = int(st.get("width") or 0)
                 info["height"] = int(st.get("height") or 0)
@@ -155,20 +160,40 @@ def probe_media(path: Path) -> dict[str, Any]:
 def polish_and_strip_metadata(raw_path: Path, work_dir: Path) -> tuple[Path, dict[str, Any]]:
     meta = probe_media(raw_path)
     out_path = work_dir / "final_reel.mp4"
+    w, h = meta["width"], meta["height"]
+
+    # Guarantee 720p+ resolution on the short side before subtle 4% zoom/crop polish
+    base_scale = ""
+    if w > 0 and h > 0 and min(w, h) < 720:
+        up = 720.0 / float(min(w, h))
+        up_w = int(round(w * up / 2.0)) * 2
+        up_h = int(round(h * up / 2.0)) * 2
+        base_scale = f"scale={up_w}:{up_h}:flags=lanczos,"
 
     vf = (
-        "scale=trunc(iw*1.04/2)*2:trunc(ih*1.04/2)*2,"
+        f"{base_scale}"
+        "scale=trunc(iw*1.04/2)*2:trunc(ih*1.04/2)*2:flags=lanczos,"
         "crop=trunc(iw/1.04/2)*2:trunc(ih/1.04/2)*2,"
         "eq=contrast=1.05:saturation=1.08:brightness=0.01,"
         "unsharp=3:3:0.4"
     )
-    cmd = [
-        "ffmpeg", "-y", "-i", str(raw_path),
+    bitexact_strip = [
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-dn", "-sn",
         "-map_metadata", "-1",
+        "-map_metadata:s:v", "-1",
+        "-map_metadata:s:a", "-1",
         "-map_chapters", "-1",
         "-fflags", "+bitexact",
+        "-flags:v", "+bitexact",
+        "-flags:a", "+bitexact",
+    ]
+    cmd = [
+        "ffmpeg", "-y", "-i", str(raw_path),
+        *bitexact_strip,
         "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
     ]
     if meta["has_audio"]:
         cmd.extend(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"])
@@ -178,13 +203,12 @@ def polish_and_strip_metadata(raw_path: Path, work_dir: Path) -> tuple[Path, dic
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=420)
     if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        fallback_vf = f"{base_scale}scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos"
         fallback_cmd = [
             "ffmpeg", "-y", "-i", str(raw_path),
-            "-map_metadata", "-1",
-            "-map_chapters", "-1",
-            "-fflags", "+bitexact",
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            *bitexact_strip,
+            "-vf", fallback_vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
             *(["-c:a", "aac", "-b:a", "192k"] if meta["has_audio"] else ["-an"]),
             "-movflags", "+faststart", str(out_path),
         ]
@@ -193,7 +217,10 @@ def polish_and_strip_metadata(raw_path: Path, work_dir: Path) -> tuple[Path, dic
             raise RuntimeError(f"FFmpeg encode failed: {(fb.stderr or proc.stderr or '')[-300:]}")
 
     final_meta = probe_media(out_path)
-    print(f"[info] Stripped metadata format_tags={final_meta['format_tags']}")
+    print(
+        f"[info] Output quality={final_meta['width']}x{final_meta['height']} "
+        f"format_tags={final_meta['format_tags']} stream_tags={final_meta['stream_tags']}"
+    )
     return out_path, final_meta
 
 
@@ -205,32 +232,87 @@ def strip_cjk(text: str) -> str:
     return cleaned.strip()
 
 
-def generate_usa_caption(chinese_title: str, gemini_key: str | None, secrets: list[str]) -> str:
+def extract_video_keyframes(video_path: Path, work_dir: Path, duration: float, count: int = 6) -> list[str]:
+    dur = max(duration or 0.0, 2.0)
+    frames_b64: list[str] = []
+    for idx in range(count):
+        ts = max(0.2, min(dur - 0.2, dur * (0.08 + 0.84 * (idx / max(count - 1, 1)))))
+        out_jpg = work_dir / f"keyframe_{idx:02d}.jpg"
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(video_path), "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "6", str(out_jpg)],
+            capture_output=True, text=True, timeout=20,
+        )
+        if proc.returncode == 0 and out_jpg.exists() and out_jpg.stat().st_size > 0:
+            frames_b64.append(base64.b64encode(out_jpg.read_bytes()).decode("ascii"))
+    return frames_b64
+
+
+def format_caption_and_hashtags(raw_text: str) -> str:
+    cleaned = strip_cjk(raw_text)
+    raw_tags = re.findall(r"#[A-Za-z0-9_]+", cleaned)
+    body = re.sub(r"#[A-Za-z0-9_]+", "", cleaned)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in body.splitlines() if ln.strip()]
+    body_text = "\n".join(lines[:3]).strip() or "Wait until the very last second—nobody saw that coming!\nWould you have kept your cool right there or walked away?"
+
+    seen_tags: set[str] = set()
+    tags: list[str] = []
+    for tag in raw_tags:
+        low = tag.lower()
+        if low not in seen_tags:
+            seen_tags.add(low)
+            tags.append(tag)
+        if len(tags) == 5:
+            break
+
+    for default_tag in ("#comedy", "#unexpected", "#funnyvideos", "#reels"):
+        if len(tags) >= 4:
+            break
+        if default_tag.lower() not in seen_tags:
+            seen_tags.add(default_tag.lower())
+            tags.append(default_tag)
+
+    return f"{body_text}\n\n{' '.join(tags[:5])}"[:1900]
+
+
+def generate_usa_caption(
+    chinese_title: str,
+    video_path: Path,
+    work_dir: Path,
+    duration: float,
+    gemini_key: str | None,
+    secrets: list[str],
+) -> str:
     prompt = (
-        "Turn this Chinese comedy/viral Short title into a short, punchy, funny 100% USA English Facebook Reels caption.\n"
+        "Watch these chronological frames from the video AND read the Chinese title, then write a HIGH-ACTION, high-performing 100% USA English Facebook Reels caption.\n"
         "Requirements:\n"
-        "- 1 to 2 short engaging lines matching the humor/twist of the title.\n"
-        "- Followed by a blank line and 5 to 8 relevant trending English hashtags (e.g. #funny #unexpected #comedy #reels #viral).\n"
-        "- Strictly Facebook Policy-Safe: NO engagement bait (never ask to like, share, comment, follow, or subscribe).\n"
+        "- Describe the real action/twist visible in the video frames—do NOT guess unseen details.\n"
+        "- Line 1: Short, punchy scroll-stopping hook highlighting the funniest/wildest moment.\n"
+        "- Line 2: High-action conversational question or relatable scenario that sparks authentic debate/shares (e.g. 'Whose fault is this—driver or mechanic?' or 'Would you stay calm here or lose it?').\n"
+        "- Blank line, then STRICTLY 4 to 5 super-relevant niche English hashtags matching what happens in the video (NEVER more than 5 hashtags!).\n"
+        "- Strictly Facebook Monetization & Policy-Safe: ZERO engagement bait words ('like', 'share', 'comment', 'follow', 'subscribe', 'tag someone').\n"
         "- ZERO Chinese/CJK characters and ZERO URLs.\n"
-        "Return ONLY the final caption and hashtags.\n\n"
+        "Return ONLY the final caption and 4-5 hashtags.\n\n"
         f"Chinese title: {chinese_title}"
     )
     if gemini_key:
+        frames_b64 = extract_video_keyframes(video_path, work_dir, duration, count=6)
+        parts: list[dict[str, Any]] = [{"inline_data": {"mime_type": "image/jpeg", "data": b}} for b in frames_b64]
+        parts.append({"text": prompt})
         for model in GEMINI_MODELS:
             for attempt in range(2):
                 try:
                     r = requests.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                         headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
-                        json={"contents": [{"parts": [{"text": prompt}]}]},
-                        timeout=25,
+                        json={"contents": [{"parts": parts}]},
+                        timeout=30,
                     )
                     if r.status_code == 200:
                         raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                        cleaned = strip_cjk(raw)
-                        if len(cleaned) >= 12:
-                            return cleaned[:1900]
+                        formatted = format_caption_and_hashtags(raw)
+                        if len(formatted) >= 20:
+                            print(f"[info] Caption generated with {model} (frames={len(frames_b64)}).")
+                            return formatted
                     elif r.status_code in (429, 500, 503):
                         time.sleep(1.5 * (attempt + 1))
                         continue
@@ -247,8 +329,10 @@ def generate_usa_caption(chinese_title: str, gemini_key: str | None, secrets: li
             translated = GoogleTranslator(source="auto", target="en").translate(chinese_title[:800]) or ""
         except Exception as exc:
             print(f"[warn] deep-translator fallback error: {exc}", file=sys.stderr)
-    cleaned_en = strip_cjk(translated) or "Wait until the very end for that plot twist!"
-    return f"{cleaned_en}\n\n#funny #unexpected #comedy #reels #viral #plotTwist"[:1900]
+    cleaned_en = strip_cjk(translated) or "Wait until the very last second—nobody saw that coming!"
+    return format_caption_and_hashtags(
+        f"{cleaned_en}\nWould you stay calm if this happened right in front of you?\n\n#comedy #unexpected #funnyvideos #reels"
+    )
 
 
 def rewind_file_kwargs(kwargs: dict[str, Any]) -> None:
@@ -352,14 +436,17 @@ def deliver_item(
     cookies_path: Path | None,
     secrets: list[str],
 ) -> None:
-    caption = generate_usa_caption(item["title"], gemini_key, secrets)
     with tempfile.TemporaryDirectory(prefix="yt_fb_") as tmp:
         work_dir = Path(tmp)
         raw_mp4 = download_youtube_video(item, work_dir, cookies_path)
         final_mp4, meta = polish_and_strip_metadata(raw_mp4, work_dir)
+        caption = generate_usa_caption(item["title"], final_mp4, work_dir, meta["duration"], gemini_key, secrets)
         fb_id, fb_url = publish_reel_or_video(page_id, page_token, final_mp4, caption, meta, secrets)
         size_mb = final_mp4.stat().st_size / (1024 * 1024)
-        print(f"[ok] Published YT {item['id']} ({size_mb:.2f} MB, {meta['duration']:.1f}s) -> FB {fb_id} ({fb_url})")
+        print(
+            f"[ok] Published YT {item['id']} ({meta['width']}x{meta['height']}, {size_mb:.2f} MB, {meta['duration']:.1f}s) "
+            f"-> FB {fb_id} ({fb_url})"
+        )
 
 
 def main() -> int:
