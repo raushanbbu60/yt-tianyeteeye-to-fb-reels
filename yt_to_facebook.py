@@ -162,21 +162,32 @@ def polish_and_strip_metadata(raw_path: Path, work_dir: Path) -> tuple[Path, dic
     out_path = work_dir / "final_reel.mp4"
     w, h = meta["width"], meta["height"]
 
-    # Guarantee 720p+ resolution on the short side before subtle 4% zoom/crop polish
-    base_scale = ""
-    if w > 0 and h > 0 and min(w, h) < 720:
-        up = 720.0 / float(min(w, h))
-        up_w = int(round(w * up / 2.0)) * 2
-        up_h = int(round(h * up / 2.0)) * 2
-        base_scale = f"scale={up_w}:{up_h}:flags=lanczos,"
-
-    vf = (
-        f"{base_scale}"
-        "scale=trunc(iw*1.04/2)*2:trunc(ih*1.04/2)*2:flags=lanczos,"
-        "crop=trunc(iw/1.04/2)*2:trunc(ih/1.04/2)*2,"
-        "eq=contrast=1.05:saturation=1.08:brightness=0.01,"
-        "unsharp=3:3:0.4"
-    )
+    # Guarantee exact >=720p on the shortest side, even after the 4% subtle zoom/crop
+    if w > 0 and h > 0:
+        if min(w, h) < 720:
+            up = 720.0 / float(min(w, h))
+            target_w = max(720, int(round(w * up / 2.0)) * 2)
+            target_h = max(720, int(round(h * up / 2.0)) * 2)
+        else:
+            target_w = (w // 2) * 2
+            target_h = (h // 2) * 2
+        zoom_w = int(round(target_w * 1.04 / 2.0)) * 2
+        zoom_h = int(round(target_h * 1.04 / 2.0)) * 2
+        vf = (
+            f"scale={zoom_w}:{zoom_h}:flags=lanczos,"
+            f"crop={target_w}:{target_h},"
+            "eq=contrast=1.05:saturation=1.08:brightness=0.01,"
+            "unsharp=3:3:0.4"
+        )
+        fallback_vf = f"scale={target_w}:{target_h}:flags=lanczos"
+    else:
+        vf = (
+            "scale=trunc(iw*1.04/2)*2:trunc(ih*1.04/2)*2:flags=lanczos,"
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2,"
+            "eq=contrast=1.05:saturation=1.08:brightness=0.01,"
+            "unsharp=3:3:0.4"
+        )
+        fallback_vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos"
     bitexact_strip = [
         "-map", "0:v:0",
         "-map", "0:a:0?",
@@ -203,7 +214,6 @@ def polish_and_strip_metadata(raw_path: Path, work_dir: Path) -> tuple[Path, dic
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=420)
     if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        fallback_vf = f"{base_scale}scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos"
         fallback_cmd = [
             "ffmpeg", "-y", "-i", str(raw_path),
             *bitexact_strip,
