@@ -43,7 +43,7 @@ def redact(text: str, secrets: list[str]) -> str:
 def fetch_rss_entries(channel_id: str) -> list[dict[str, Any]]:
     url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
     last_err: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             r = requests.get(url, headers=HTTP_HEADERS, timeout=20)
             r.raise_for_status()
@@ -68,8 +68,40 @@ def fetch_rss_entries(channel_id: str) -> list[dict[str, Any]]:
             return entries
         except Exception as exc:
             last_err = exc
-            if attempt < 2:
-                time.sleep(1.5 * (2**attempt))
+            if attempt < 4:
+                time.sleep(min(15.0, 2.0 * (attempt + 1)))
+
+    # Fallback: YouTube uploads playlist via yt-dlp when RSS returns transient 503
+    print(f"[warn] YouTube RSS unavailable ({last_err}); trying uploads playlist fallback...", file=sys.stderr)
+    uploads_playlist = f"UU{channel_id[2:]}" if channel_id.startswith("UC") else ""
+    if uploads_playlist:
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "yt_dlp",
+                    "--flat-playlist", "--dump-single-json",
+                    "--playlist-end", "15",
+                    f"https://www.youtube.com/playlist?list={uploads_playlist}",
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                raw_entries = [x for x in (data.get("entries") or []) if isinstance(x, dict) and x.get("id")]
+                # Playlist returns newest first -> reverse to oldest -> newest
+                raw_entries.reverse()
+                return [
+                    {
+                        "id": str(x["id"]),
+                        "title": str(x.get("title") or ""),
+                        "url": str(x.get("url") or f"https://www.youtube.com/watch?v={x['id']}"),
+                        "published": str(x.get("upload_date") or ""),
+                    }
+                    for x in raw_entries
+                ]
+        except Exception as fb_exc:
+            print(f"[warn] Uploads playlist fallback failed: {fb_exc}", file=sys.stderr)
+
     raise RuntimeError(f"Failed to fetch YouTube RSS feed: {last_err}")
 
 
@@ -80,9 +112,18 @@ def download_youtube_video(item: dict[str, Any], work_dir: Path, cookies_path: P
 
     has_cookies = bool(cookies_path and cookies_path.exists())
     attempts: list[tuple[bool, str | None]] = (
-        [(True, None), (True, "web,mweb"), (True, "tv,web_safari"), (True, "tv_simply"), (False, "android_vr"), (False, "tv")]
+        [
+            (True, None),
+            (True, "web,mweb"),
+            (True, "tv,web_safari"),
+            (True, "tv_simply"),
+            (False, "mweb"),
+            (False, "android_vr"),
+            (False, "tv"),
+            (False, "web"),
+        ]
         if has_cookies
-        else [(False, None), (False, "android_vr"), (False, "tv"), (False, "tv_simply"), (False, "tv,web_safari")]
+        else [(False, None), (False, "mweb"), (False, "android_vr"), (False, "tv"), (False, "tv_simply"), (False, "tv,web_safari")]
     )
     last_err = ""
     for url in dict.fromkeys(urls):

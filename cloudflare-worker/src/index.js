@@ -11,6 +11,10 @@ async function fetchLatestRssVideoId(channelId) {
         method: "GET",
         headers: { "User-Agent": "Mozilla/5.0 (compatible; RSSWatcher/1.0)" },
       });
+      if (resp.status >= 500) {
+        console.log(`YouTube RSS transient HTTP ${resp.status}; will retry next minute.`);
+        return null;
+      }
       if (!resp.ok) throw new Error(`YouTube RSS HTTP ${resp.status}`);
       const xml = await resp.text();
       const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((m) => {
@@ -70,14 +74,24 @@ export default {
   async scheduled(event, env, ctx) {
     const latestId = await fetchLatestRssVideoId(env.YT_CHANNEL_ID);
     if (!latestId) {
-      console.log("No YouTube RSS entries found.");
       return;
     }
     const kvKey = "latest:tianyeteeye";
+    const seenKey = "seen:tianyeteeye";
     const prevId = await env.YT_TIANYETEEYE_STATE.get(kvKey);
-    if (prevId !== latestId) {
+    let seen = [];
+    try {
+      const rawSeen = await env.YT_TIANYETEEYE_STATE.get(seenKey);
+      if (rawSeen) seen = JSON.parse(rawSeen);
+    } catch (_) {}
+    if (!Array.isArray(seen)) seen = [];
+    if (prevId && !seen.includes(prevId)) seen.push(prevId);
+
+    if (!seen.includes(latestId)) {
       await triggerGithubWorkflow(env);
+      seen.push(latestId);
       await env.YT_TIANYETEEYE_STATE.put(kvKey, latestId);
+      await env.YT_TIANYETEEYE_STATE.put(seenKey, JSON.stringify(seen.slice(-30)));
       console.log(`New YouTube video detected: ${latestId} (was: ${prevId || "none"}). Triggered GitHub Actions.`);
     } else {
       console.log(`Checked @tianyeteeye RSS; no new videos (${latestId}).`);
