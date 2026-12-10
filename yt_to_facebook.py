@@ -355,15 +355,29 @@ def generate_usa_caption(
                     r = requests.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                         headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
-                        json={"contents": [{"parts": parts}]},
+                        json={
+                            "contents": [{"parts": parts}],
+                            "generationConfig": {"maxOutputTokens": 1024, "temperature": 0.75},
+                        },
                         timeout=30,
                     )
                     if r.status_code == 200:
-                        raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        data = r.json()
+                        cand = (data.get("candidates") or [{}])[0]
+                        finish_reason = cand.get("finishReason")
+                        text_parts = [
+                            p.get("text", "")
+                            for p in (cand.get("content") or {}).get("parts") or []
+                            if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                        ]
+                        raw = "\n".join(text_parts).strip()
+                        has_tags = len(re.findall(r"#[A-Za-z0-9_]+", raw)) >= 2
                         formatted = format_caption_and_hashtags(raw)
-                        if len(formatted) >= 20:
+                        if finish_reason == "STOP" and has_tags and len(formatted) >= 35:
                             print(f"[info] Caption generated with {model} (frames={len(frames_b64)}).")
                             return formatted
+                        print(f"[warn] Gemini {model} incomplete output (finish={finish_reason}, tags={has_tags}); trying next...", file=sys.stderr)
+                        break
                     elif r.status_code in (429, 500, 503):
                         time.sleep(1.5 * (attempt + 1))
                         continue
